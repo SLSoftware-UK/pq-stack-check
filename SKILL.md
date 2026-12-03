@@ -34,7 +34,7 @@ This area is moving quickly. If this date is more than about three months old, r
 python3 <skill>/scripts/pq_check.py . --host app.example.com   # live TLS (local OpenSSL 3.5+)
 python3 <skill>/scripts/pq_check.py . --db                     # Postgres only (psql, PG* variables)
 python3 <skill>/scripts/pq_check.py . --deps                   # pip-audit and npm audit
-python3 <skill>/scripts/pq_check.py . --history                # secrets added in any commit (offline)
+python3 <skill>/scripts/pq_check.py . --history                # secrets added in any commit, and whether they are still there (offline)
 ```
 
 Other options: `--report pq-report.md`, `--json`, `--fail-on high|medium|low|none`.

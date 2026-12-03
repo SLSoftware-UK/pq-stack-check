@@ -9,6 +9,7 @@ import ast
 import datetime
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -409,17 +410,64 @@ def check_files(files, stacks):
 MAX_HISTORY_COMMITS = 5000
 MAX_HISTORY_BYTES = 200_000_000
 MAX_HISTORY_SECONDS = 180
+MAX_HEAD_FILE_BYTES = 2_000_000
 EXAMPLE_NAME = re.compile(r"example|sample|template", re.I)
 KEY_FILES = re.compile(r"(^|/)(id_(rsa|dsa|ecdsa|ed25519)|[^/]+\.(p12|pfx|jks|keystore))$", re.I)
 PRIVATE_KEY = re.compile(r"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY")
+# A secret-like name assigned a long quoted literal. Only reported when the value also looks random.
+GENERIC_SECRET = re.compile(
+    r"""(?i)(?:secret|token|passw(?:or)?d|passwd|pwd|api[_-]?key|private[_-]?key|auth[_-]?key|access[_-]?key)"""
+    r"""[\w-]*["']?\s*[:=]\s*["']([^"'\s]{20,})["']""")
+NOT_A_SECRET_VALUE = re.compile(r"\$\{|\{\{|<|%\(|%s|os\.environ|process\.env|getenv|://[^@]*$|^[./~]|\.(com|org|net|io)\b", re.I)
+
+
+def entropy(value):
+    """Shannon entropy in bits per character."""
+    counts = {c: value.count(c) for c in set(value)}
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+
+
+def looks_random(value):
+    return (len(value) >= 20 and entropy(value) >= 3.5 and any(c.isdigit() for c in value)
+            and any(c.isalpha() for c in value) and not NOT_A_SECRET_VALUE.search(value)
+            and not rules.PLACEHOLDER.search(value))
+
+
+def history_line_hits(text):
+    """Yield (check, kind) for each secret-like thing on one line. Values are never returned."""
+    if PRIVATE_KEY.search(text):
+        yield "history-secret", "private key"
+    for _sev, rx, label in rules.SECRETS:
+        if rx.search(text):
+            yield "history-secret", label
+    for m in rules.DB_URL.finditer(text):
+        if not rules.PLACEHOLDER.search(m[2]) and m[3].lower() not in rules.LOCAL_HOSTS:
+            yield "history-secret", f"{m[1]} URL with an embedded password"
+    m = GENERIC_SECRET.search(text)
+    if m and looks_random(m[1]):
+        yield "history-generic", "long random-looking value assigned to a secret-like name"
+
+
+def still_in_checkout(git, check, kind, where):
+    """True if the same kind of thing is in the current checkout; None if that cannot be told."""
+    if subprocess.run(git + ["rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode:
+        return None
+    if check in ("history-env", "history-keyfile"):
+        return subprocess.run(git + ["cat-file", "-e", f"HEAD:{where}"], capture_output=True).returncode == 0
+    r = subprocess.run(git + ["show", f"HEAD:{where}"], capture_output=True)
+    if r.returncode:
+        return False  # the file is gone
+    if len(r.stdout) > MAX_HEAD_FILE_BYTES:
+        return None
+    for line in r.stdout.decode("utf-8", errors="replace").splitlines():
+        if len(line) <= 2000 and any(k == kind for _c, k in history_line_hits(line)):
+            return True
+    return False
 
 
 def check_history(root, patterns):
-    """Scan lines ever added in any commit with the same patterns as the current files.
-
-    Only added lines are read. Matched values are never stored or printed: a finding keeps
-    a file, a kind of secret and the commits it appeared in.
-    """
+    # Scan lines ever added in any commit. Only added lines are read. Matched values are never
+    # stored or printed: a finding keeps a file, a kind of secret and the commits it appeared in.
     if not shutil.which("git"):
         not_checked.append("git not installed: history scan skipped")
         return
@@ -477,15 +525,8 @@ def check_history(root, patterns):
             continue
         if ignore or not line.startswith("+") or len(line) > 2000 or EXAMPLE_NAME.search(path.rsplit("/", 1)[-1]):
             continue
-        text = line[1:]
-        if PRIVATE_KEY.search(text):
-            record("history-secret", "private key", path)
-        for _sev, rx, label in rules.SECRETS:
-            if rx.search(text):
-                record("history-secret", label, path)
-        for m in rules.DB_URL.finditer(text):
-            if not rules.PLACEHOLDER.search(m[2]) and m[3].lower() not in rules.LOCAL_HOSTS:
-                record("history-secret", f"{m[1]} URL with an embedded password", path)
+        for check, kind in history_line_hits(line[1:]):
+            record(check, kind, path)
     proc.stdout.close()
     proc.wait()
     if proc.returncode not in (0, None) and not stopped:
@@ -493,17 +534,21 @@ def check_history(root, patterns):
     for (check, kind, where), e in hits.items():
         span = (f"commit {e['newest']}" if e["count"] == 1
                 else f"{e['count']} commits, newest {e['newest']}, oldest {e['oldest']}")
+        present = still_in_checkout(git, check, kind, where)
+        now = {True: " Still in the current files.", False: " No longer in the current files.", None: ""}[present]
         if check == "history-secret":
-            msg = f"Looks like a {kind}, added in {span}. It stays in history after removal: if this repository was ever pushed or shared, rotate it."
+            msg = f"Looks like a {kind}, added in {span}.{now} It stays in history after removal: if this repository was ever pushed or shared, rotate it."
+        elif check == "history-generic":
+            msg = f"A {kind}, added in {span}.{now} Pattern-based guess with some false alarms: check it, and rotate it if it is real and the repository was ever shared."
         else:
-            msg = f"A {kind} was committed in {span}. It stays in history after removal: check it for secrets and rotate them."
-        add("HIGH", check, where, msg)
+            msg = f"A {kind} was committed in {span}.{now} It stays in history after removal: check it for secrets and rotate them."
+        add("MEDIUM" if check == "history-generic" else "HIGH", check, where, msg)
     if commits >= MAX_HISTORY_COMMITS:
         not_checked.append(f"History scan covered only the newest {MAX_HISTORY_COMMITS} commits")
     if stopped:
         not_checked.append(f"History scan {stopped}: results are partial")
-    not_checked.append("History scan uses the same patterns as the current files, with no entropy checks "
-                       "(use gitleaks or trufflehog for a thorough scan)")
+    not_checked.append("History scan uses fixed secret patterns plus one entropy-based guess, and cannot tell whether a "
+                       "secret was rotated (use gitleaks or trufflehog for a thorough scan)")
 
 
 def check_git(root, patterns, history=False):

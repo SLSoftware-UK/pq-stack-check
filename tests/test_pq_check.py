@@ -250,6 +250,55 @@ class History(unittest.TestCase):
             out, _ = run_history(d)
             self.assertTrue(any("history scan skipped" in n for n in out["not_checked"]))
 
+    def test_message_says_whether_the_secret_is_still_in_the_current_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_repo(d, [{"gone.py": f"T = '{FAKE_GH_TOKEN}'\n", "kept.py": f"T = '{FAKE_GH_TOKEN}'\n"}, {"gone.py": "T = None\n"}])
+            out, _ = run_history(d)
+            by_file = {f["where"]: f["message"] for f in out["findings"] if f["check"] == "history-secret"}
+            self.assertIn("No longer in the current files", by_file["gone.py"])
+            self.assertIn("Still in the current files", by_file["kept.py"])
+
+    def test_env_file_status_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_repo(d, [{".env": "A=1\n", "sub/.env": "B=2\n"}, {"sub/.env": None, "x.txt": "x\n"}])
+            out, _ = run_history(d)
+            by_file = {f["where"]: f["message"] for f in out["findings"] if f["check"] == "history-env"}
+            self.assertIn("Still in the current files", by_file[".env"])
+            self.assertIn("No longer in the current files", by_file["sub/.env"])
+
+    def test_random_looking_value_in_a_secret_named_variable_is_a_medium_guess(self):
+        value = "k8Jd92" + "LmQp0x" + "Zr4TyU" + "w71VbN" + "c3Hs"  # random-looking, assembled so scanners ignore this file
+        with tempfile.TemporaryDirectory() as d:
+            make_repo(d, [{"cfg.py": f'API_TOKEN = "{value}"\n'}, {"cfg.py": "API_TOKEN = None\n"}])
+            out, r = run_history(d)
+            hits = [f for f in out["findings"] if f["check"] == "history-generic"]
+            self.assertEqual([(f["severity"], f["where"]) for f in hits], [("MEDIUM", "cfg.py")])
+            self.assertIn("No longer in the current files", hits[0]["message"])
+            self.assertNotIn(value, r.stdout)
+
+    def test_values_that_are_not_secrets_are_not_guessed_at(self):
+        lines = [
+            'password = "changeme-changeme-changeme"',            # placeholder
+            'token = "${SOME_TOKEN_VALUE_12345678}"',              # template
+            'secret = "abc123"',                                   # short
+            'api_key = "aaaaaaaaaaaaaaaaaaaaaaaa1"',               # low entropy
+            'api_key = "https://example.com/api/v1/endpoint1"',    # URL
+            'token = "../relative/path/to/the/token/file1"',       # path
+            'secret_key = os.environ["SOME_LONG_VARIABLE_NAME_9"]',  # reads the environment
+            'DEBUG = "k8Jd92LmQp0xZr4TyUw71VbNc3Hs"',              # not a secret-like name
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            make_repo(d, [{"cfg.py": "\n".join(lines) + "\n"}])
+            out, _ = run_history(d)
+            self.assertFalse([f for f in out["findings"] if f["check"].startswith("history")], out["findings"])
+
+    def test_random_guess_skips_example_files(self):
+        value = "k8Jd92" + "LmQp0x" + "Zr4TyU" + "w71VbN" + "c3Hs"
+        with tempfile.TemporaryDirectory() as d:
+            make_repo(d, [{"settings.example.py": f'API_TOKEN = "{value}"\n'}])
+            out, _ = run_history(d)
+            self.assertFalse([f for f in out["findings"] if f["check"].startswith("history")])
+
     def hostile_repo(self, d, marker):
         """A repo whose own config would run a program when git shows a diff (textconv)."""
         make_repo(d, [{"a.txt": "1\n", ".gitattributes": "*.txt diff=evil\n"}, {"a.txt": "2\n"}])

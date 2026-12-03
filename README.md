@@ -8,14 +8,15 @@ It is a pattern-based first pass, **not a security audit**. It will miss things 
 ## Requirements
 
 - Python 3.9 or later (standard library only). The 1.0 tests passed on 3.9, 3.11 and 3.13 on Linux.
-  The full 1.1 suite has been run on Python 3.14 only: on Windows 11 and on Ubuntu (WSL). macOS is untested.
+  The full suite has been run on Python 3.14 on Windows 11 and on Ubuntu (WSL). A colleague has also
+  run the tool on macOS with no problems (the macOS and Python versions were not recorded).
 - Optional: `git` (committed `.env` check and `--history`), the `openssl` command at 3.5 or later (`--host`; the
   tool runs the `openssl` program, not Python's `ssl` module, so on Windows it must be on `PATH`),
   `psql` (`--db`), `pip-audit` and `npm` (`--deps`).
 
 ## Download and install
 
-Download [pq-stack-check-1.1.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.1.0/pq-stack-check-1.1.0.zip)
+Download [pq-stack-check-1.2.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.2.0/pq-stack-check-1.2.0.zip)
 from the [latest release](https://github.com/SLSoftware-UK/pq-stack-check/releases/latest). The
 release notes give its SHA-256 checksum.
 
@@ -41,9 +42,15 @@ To also scan every commit for secrets that were added and later removed (offline
 python3 pq-stack-check/scripts/pq_check.py /path/to/project --history
 ```
 
-It reads only added lines, uses the same patterns as the current-file scan, and reports the file, the
-kind of secret and the commits, never the value. It covers up to 5,000 commits, 200 MB of history and
-180 seconds, and says so under "Not checked" if it stops early or the clone is shallow.
+It reads only added lines and reports the file, the kind of secret and the commits, never the value.
+Each finding says whether the secret is **still in the current files** or has been removed, because a
+secret that is still there needs fixing now, and one that was removed still needs rotating if the
+repository was ever shared. It checks the fixed secret patterns used for the current files, committed
+`.env` and private-key files, and one entropy-based guess: a long random-looking quoted value assigned
+to a secret-like name (`token`, `password`, `api_key`, ...). The guess is reported as MEDIUM, not HIGH,
+and skips placeholders, template variables, URLs, paths, short or repetitive values and example files.
+It covers up to 5,000 commits, 200 MB of history and 180 seconds, and says so under "Not checked" if it
+stops early or the clone is shallow.
 
 In CI (exit code 1 when a finding meets the threshold, 2 for a usage error):
 
@@ -74,9 +81,13 @@ Detection uses manifests, file names and a few content patterns. Correct it with
 ## Known limits
 
 - Line-based rules miss values split over several lines, and cannot follow variables.
-- `--history` is a first pass: the same patterns as the current files, no entropy checks, no live
-  verification, and it cannot tell whether a secret was rotated. Use gitleaks or trufflehog for a
-  thorough scan. Merge-commit diffs are not read (the commits they merge are).
+- `--history` is a first pass. It has fixed patterns plus one entropy-based guess, no live
+  verification, and it cannot tell whether a secret was rotated. The guess only looks at quoted values
+  next to a secret-like name, so it misses secrets in other shapes (and can still raise false alarms).
+  Run on three of the author's own repositories (830 commits) it found nothing, and an independent
+  `grep` over the same diffs agreed, so its false-alarm rate on real code is not well measured.
+  Use gitleaks or trufflehog for a thorough scan. Merge-commit diffs are not read (the commits they
+  merge are).
 - Some findings are context-blind. A hard-coded `SECRET_KEY` is reported HIGH even when it is a
   development fallback behind `if DEBUG:` that production refuses to use. Range pins such as
   `django>=6.1,<6.2` are reported as "not pinned" (LOW).
@@ -92,7 +103,7 @@ Detection uses manifests, file names and a few content patterns. Correct it with
   `ssl_groups = X25519MLKEM768:X25519` and `password_encryption = md5`, and against an unreachable
   server. Not tested: PostgreSQL before 18 (it has no `ssl_groups` setting, so that check stays
   silent), poolers such as PgBouncer, or a remote server with a real certificate.
-- macOS is untested.
+- macOS: a colleague reports it works, but the author has not run it there and the macOS and Python versions were not recorded.
 - Version and library advice is dated 3 December 2026.
 
 ## Support

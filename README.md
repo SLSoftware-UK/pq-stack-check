@@ -15,6 +15,7 @@ It is a pattern-based first pass, **not a security audit**. It will miss things 
 - Disabled certificate or token verification, weak hashing and randomness
 - Dependencies and runtimes (see "Known limits" for what this does not cover):
   - dependencies in `requirements*.txt` that are not pinned to an exact version
+  - versions of a short list of libraries (`psycopg`, `psycopg2-binary`, `cryptography`, `paramiko`, `asyncssh`, `jose`, `PyJWT`) against sourced post-quantum thresholds, read from `requirements*.txt`, `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `package.json` and `package-lock.json` (thresholds and sources in `references/dependencies.md`)
   - binary packages such as `psycopg` that bundle their own OpenSSL, so a base-image update does not reach them
   - base images and pinned runtime versions (Python and Node images, `go.mod`, `.nvmrc`) that predate hybrid post-quantum TLS
   - with the optional `--deps` check, known vulnerabilities reported by `pip-audit` and `npm audit`
@@ -30,7 +31,7 @@ It is a pattern-based first pass, **not a security audit**. It will miss things 
 
 ## Download and install
 
-Download [pq-stack-check-1.2.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.2.0/pq-stack-check-1.2.0.zip)
+Download [pq-stack-check-1.3.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.3.0/pq-stack-check-1.3.0.zip)
 from the [latest release](https://github.com/SLSoftware-UK/pq-stack-check/releases/latest). The
 release notes give its SHA-256 checksum.
 
@@ -95,11 +96,15 @@ Detection uses manifests, file names and a few content patterns. Correct it with
 ## Known limits
 
 - Line-based rules miss values split over several lines, and cannot follow variables.
-- Dependency checking is thin. Only `requirements*.txt` is read for pinning, and nothing reads
-  `pyproject.toml`, `Pipfile`, `poetry.lock` or the versions in `package.json`. It does not check
-  whether libraries such as `cryptography`, `PyJWT` or `pyOpenSSL` are new enough for post-quantum
-  use, and it does not flag outdated versions. Known-vulnerability checks run only with `--deps`, and
-  only for Python and npm. Other ecosystems are listed under "Not checked" with the command to run.
+- Dependency checking is limited. Versions are checked for seven libraries only (see
+  `references/dependencies.md`); other libraries, `pyOpenSSL` and every Java, Rust, .NET, PHP and Ruby
+  library are not checked, and `yarn.lock` and `pnpm-lock.yaml` are not read. A lower bound such as
+  `>=2.9` is reported as LOW because it only says older versions are allowed; a lock file or exact pin
+  gives the real version. Thresholds are a snapshot dated 3 December 2026. The bundled-OpenSSL
+  thresholds come from inspecting the Linux x86_64 wheels only. Pure pattern reading: it does not
+  resolve ranges, extras or environment markers, so a library pulled in indirectly with no lock file is
+  not seen. Known-vulnerability checks run only with `--deps`, and only for Python and npm. Other
+  ecosystems are listed under "Not checked" with the command to run.
 - `--history` is a first pass. It has fixed patterns plus one entropy-based guess, no live
   verification, and it cannot tell whether a secret was rotated. The guess only looks at quoted values
   next to a secret-like name, so it misses secrets in other shapes (and can still raise false alarms).

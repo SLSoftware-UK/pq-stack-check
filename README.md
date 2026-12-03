@@ -120,13 +120,15 @@ Detection uses manifests, file names and a few content patterns. Correct it with
   was run against a local `openssl s_server` for the hybrid, classical-only and closed-port cases. Three
   environment cases are tested automatically: OpenSSL missing, OpenSSL older than 3.5 and LibreSSL.
   Each is listed under "Not checked" and never reported as a pass. Not compared with a browser's
-  developer tools, and not run on macOS.
+  developer tools. Not run by the author on macOS (see below).
   - Needs OpenSSL 3.5 or later as `openssl` on `PATH`. Check with `openssl version`: it must say
     `OpenSSL 3.5` or higher. Many Linux releases ship 3.0 to 3.2, and macOS's `/usr/bin/openssl` is
     LibreSSL, so neither works as it is.
   - Windows: the one included with Git for Windows is 3.5.x. Linux: use a distribution release that
-    ships 3.5 or later. macOS: install a current OpenSSL (for example with Homebrew) and put it first on
-    `PATH`. These install routes are not tested here; only the version check is.
+    ships 3.5 or later. macOS: install a current OpenSSL with Homebrew and put it first on `PATH`; a
+    colleague did this and `--host` worked (the macOS, Python and OpenSSL versions were not recorded).
+    The Windows and Linux routes were checked only on the author's machines, and only the version check
+    was tested on other setups.
 - `--deps`: run for real with `pip-audit` 2.10.1 and `npm` 11 on Windows, for both a vulnerable and a
   clean project. A tool that fails to run (for example no network) is listed under "Not checked" and is
   no longer reported as a finding. Composer, Bundler, Go, Cargo, .NET and Java audits are not run.
@@ -134,7 +136,7 @@ Detection uses manifests, file names and a few content patterns. Correct it with
   `ssl_groups = X25519MLKEM768:X25519` and `password_encryption = md5`, and against an unreachable
   server. Not tested: PostgreSQL before 18 (it has no `ssl_groups` setting, so that check stays
   silent), poolers such as PgBouncer, or a remote server with a real certificate.
-- macOS: a colleague reports it works, but the author has not run it there and the macOS and Python versions were not recorded.
+- macOS: a colleague reports the scan works and that `--host` worked with Homebrew's OpenSSL first on `PATH`. The author has not run it on macOS, and the macOS, Python and OpenSSL versions were not recorded.
 - Version and library advice is dated 3 December 2026.
 
 ## Support

@@ -5,6 +5,20 @@ common security faults. Works as a Claude skill or as a plain command-line scrip
 
 It is a pattern-based first pass, **not a security audit**. It will miss things and raise false alarms.
 
+## What it looks for
+
+- Public-key cryptography to record and plan to replace
+- Token and key columns too small for post-quantum sizes
+- TLS and database connection settings
+- Hard-coded secrets, committed env files and private keys, including ones added in earlier commits
+  (optional `--history` scan)
+- Disabled certificate or token verification, weak hashing and randomness
+- Dependencies and runtimes (see "Known limits" for what this does not cover):
+  - dependencies in `requirements*.txt` that are not pinned to an exact version
+  - binary packages such as `psycopg` that bundle their own OpenSSL, so a base-image update does not reach them
+  - base images and pinned runtime versions (Python and Node images, `go.mod`, `.nvmrc`) that predate hybrid post-quantum TLS
+  - with the optional `--deps` check, known vulnerabilities reported by `pip-audit` and `npm audit`
+
 ## Requirements
 
 - Python 3.9 or later (standard library only). The 1.0 tests passed on 3.9, 3.11 and 3.13 on Linux.
@@ -81,6 +95,11 @@ Detection uses manifests, file names and a few content patterns. Correct it with
 ## Known limits
 
 - Line-based rules miss values split over several lines, and cannot follow variables.
+- Dependency checking is thin. Only `requirements*.txt` is read for pinning, and nothing reads
+  `pyproject.toml`, `Pipfile`, `poetry.lock` or the versions in `package.json`. It does not check
+  whether libraries such as `cryptography`, `PyJWT` or `pyOpenSSL` are new enough for post-quantum
+  use, and it does not flag outdated versions. Known-vulnerability checks run only with `--deps`, and
+  only for Python and npm. Other ecosystems are listed under "Not checked" with the command to run.
 - `--history` is a first pass. It has fixed patterns plus one entropy-based guess, no live
   verification, and it cannot tell whether a secret was rotated. The guess only looks at quoted values
   next to a secret-like name, so it misses secrets in other shapes (and can still raise false alarms).

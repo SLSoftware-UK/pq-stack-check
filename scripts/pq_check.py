@@ -15,6 +15,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -405,7 +406,107 @@ def check_files(files, stacks):
             add("LOW", "transport", seen[name][1], f"{name} is off: {why}.")
 
 
-def check_git(root, patterns):
+MAX_HISTORY_COMMITS = 5000
+MAX_HISTORY_BYTES = 200_000_000
+MAX_HISTORY_SECONDS = 180
+EXAMPLE_NAME = re.compile(r"example|sample|template", re.I)
+KEY_FILES = re.compile(r"(^|/)(id_(rsa|dsa|ecdsa|ed25519)|[^/]+\.(p12|pfx|jks|keystore))$", re.I)
+PRIVATE_KEY = re.compile(r"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY")
+
+
+def check_history(root, patterns):
+    """Scan lines ever added in any commit with the same patterns as the current files.
+
+    Only added lines are read. Matched values are never stored or printed: a finding keeps
+    a file, a kind of secret and the commits it appeared in.
+    """
+    if not shutil.which("git"):
+        not_checked.append("git not installed: history scan skipped")
+        return
+    git = ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-C", str(root)]
+    shallow = subprocess.run(git + ["rev-parse", "--is-shallow-repository"], capture_output=True, text=True)
+    if shallow.returncode:
+        not_checked.append("Not a git repository (or git refused it): history scan skipped")
+        return
+    if shallow.stdout.strip() == "true":
+        not_checked.append("This is a shallow clone: older history is missing from the history scan")
+    cmd = git + ["log", "--all", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                 f"--max-count={MAX_HISTORY_COMMITS}", "--format=%x01%h"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    hits = {}  # (check, kind, path) -> {"count", "newest", "oldest"}; git log lists newest first
+    commit, path, in_header, ignore = "", "", False, True
+    commits = size = 0
+    started, stopped = time.monotonic(), ""
+
+    def record(check, kind, where):
+        entry = hits.setdefault((check, kind, where), {"count": 0, "newest": commit, "oldest": commit})
+        if entry["oldest"] != commit or entry["count"] == 0:
+            entry["count"] += 1
+            entry["oldest"] = commit
+
+    for raw in proc.stdout:
+        size += len(raw)
+        if size > MAX_HISTORY_BYTES:
+            stopped = f"stopped after {MAX_HISTORY_BYTES // 1_000_000} MB of history"
+        elif time.monotonic() - started > MAX_HISTORY_SECONDS:
+            stopped = f"stopped after {MAX_HISTORY_SECONDS} seconds"
+        if stopped:
+            proc.kill()
+            break
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("\x01"):
+            commit, commits = line[1:], commits + 1
+            continue
+        if line.startswith("diff --git "):
+            in_header, path, ignore = True, "", True
+            continue
+        if in_header:
+            if line.startswith("+++ "):
+                target = line[4:].split("\t")[0]
+                path = target[2:] if target.startswith("b/") else ""
+                parts = path.split("/")
+                ignore = (not path or is_excluded(path, patterns) or any(d in SKIP_DIRS for d in parts[:-1]))
+                if not ignore:
+                    name = parts[-1]
+                    if name.lower().startswith(".env") and not EXAMPLE_NAME.search(name):
+                        record("history-env", "environment file", path)
+                    elif KEY_FILES.search(path):
+                        record("history-keyfile", "private key file", path)
+            elif line.startswith("@@"):
+                in_header = False
+            continue
+        if ignore or not line.startswith("+") or len(line) > 2000 or EXAMPLE_NAME.search(path.rsplit("/", 1)[-1]):
+            continue
+        text = line[1:]
+        if PRIVATE_KEY.search(text):
+            record("history-secret", "private key", path)
+        for _sev, rx, label in rules.SECRETS:
+            if rx.search(text):
+                record("history-secret", label, path)
+        for m in rules.DB_URL.finditer(text):
+            if not rules.PLACEHOLDER.search(m[2]) and m[3].lower() not in rules.LOCAL_HOSTS:
+                record("history-secret", f"{m[1]} URL with an embedded password", path)
+    proc.stdout.close()
+    proc.wait()
+    if proc.returncode not in (0, None) and not stopped:
+        not_checked.append("git log failed: history scan incomplete")
+    for (check, kind, where), e in hits.items():
+        span = (f"commit {e['newest']}" if e["count"] == 1
+                else f"{e['count']} commits, newest {e['newest']}, oldest {e['oldest']}")
+        if check == "history-secret":
+            msg = f"Looks like a {kind}, added in {span}. It stays in history after removal: if this repository was ever pushed or shared, rotate it."
+        else:
+            msg = f"A {kind} was committed in {span}. It stays in history after removal: check it for secrets and rotate them."
+        add("HIGH", check, where, msg)
+    if commits >= MAX_HISTORY_COMMITS:
+        not_checked.append(f"History scan covered only the newest {MAX_HISTORY_COMMITS} commits")
+    if stopped:
+        not_checked.append(f"History scan {stopped}: results are partial")
+    not_checked.append("History scan uses the same patterns as the current files, with no entropy checks "
+                       "(use gitleaks or trufflehog for a thorough scan)")
+
+
+def check_git(root, patterns, history=False):
     if not shutil.which("git"):
         not_checked.append("git not installed: committed .env check skipped")
         return
@@ -418,7 +519,8 @@ def check_git(root, patterns):
         n = f.rsplit("/", 1)[-1]
         if n.startswith(".env") and not re.search(r"example|sample|template", n) and not is_excluded(f, patterns):
             add("HIGH", "committed-env", f, "Environment file is tracked by git. Check it for secrets, remove it and rotate them.")
-    not_checked.append("Git history was not scanned for old secrets (use gitleaks or trufflehog)")
+    if not history:
+        not_checked.append("Git history was not scanned for old secrets (use --history, or gitleaks or trufflehog)")
 
 
 # ---------------------------------------------------------------- optional live checks
@@ -528,15 +630,25 @@ def check_deps(root, files, stacks):
     if "python" in stacks:
         if reqs and shutil.which("pip-audit"):
             for rel in reqs:
-                if run(["pip-audit", "-r", str(root / rel)], timeout=600).returncode:
-                    add("MEDIUM", "pip-audit", rel, "pip-audit reported problems or failed. Run it directly for details.")
+                r = run(["pip-audit", "-r", str(root / rel)], timeout=600)
+                if r.returncode == 0:
+                    continue
+                if re.search(r"Found \d+ known vulnerabilit", r.stdout + r.stderr):
+                    add("MEDIUM", "pip-audit", rel, "pip-audit found known vulnerabilities. Run it directly for details.")
+                else:
+                    not_checked.append(clean(f"pip-audit did not complete for {rel}: {(r.stderr or r.stdout).strip()[:150]}"))
         else:
             not_checked.append("Python audit skipped (needs requirements*.txt and pip-audit)")
     if "javascript" in stacks:
         if locks and shutil.which("npm"):
             for rel in locks:
-                if run(["npm", "audit", "--omit=dev", "--audit-level=high"], cwd=(root / rel).parent, timeout=600).returncode:
-                    add("MEDIUM", "npm-audit", rel, "npm audit reported high-severity issues or failed. Run it directly.")
+                r = run(["npm", "audit", "--omit=dev", "--audit-level=high"], cwd=(root / rel).parent, timeout=600)
+                if r.returncode == 0:
+                    continue
+                if re.search(r"# npm audit report|\d+ [\w ]*vulnerabilit", r.stdout):
+                    add("MEDIUM", "npm-audit", rel, "npm audit found high-severity issues. Run it directly for details.")
+                else:
+                    not_checked.append(clean(f"npm audit did not complete for {rel}: {(r.stderr or r.stdout).strip()[:150]}"))
         else:
             not_checked.append("npm audit skipped (needs package-lock.json and npm); use your package manager's audit")
     for stack, command in OTHER_AUDITS.items():
@@ -585,6 +697,8 @@ def main():
     ap.add_argument("--host", action="append", default=[], help="live TLS probe of a host you control")
     ap.add_argument("--db", action="store_true", help="read-only Postgres catalogue queries via psql and PG* variables")
     ap.add_argument("--deps", action="store_true", help="run pip-audit and npm audit (network; trusted projects only)")
+    ap.add_argument("--history", action="store_true",
+                    help="also scan lines added in every commit for the same secrets (offline, read-only)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--report", help="also write the output to this file")
     ap.add_argument("--fail-on", choices=["high", "medium", "low", "none"], default="high")
@@ -608,7 +722,9 @@ def main():
         return 0
 
     check_files(files, stacks)
-    check_git(root, a.exclude)
+    check_git(root, a.exclude, a.history)
+    if a.history:
+        check_history(root, a.exclude)
     if excluded:
         not_checked.append(f"{len(excluded)} file(s) skipped by --exclude")
     not_checked.append("Folders skipped by default: " + ", ".join(sorted(SKIP_DIRS)))

@@ -7,22 +7,22 @@ It is a pattern-based first pass, **not a security audit**. It will miss things 
 
 ## Requirements
 
-- Python 3.9 or later (standard library only). Tests pass on 3.9, 3.11 and 3.13 on Linux, and on
-  3.14 on Windows 11. macOS is untested.
-- Optional: `git` (committed `.env` check), the `openssl` command at 3.5 or later (`--host`; the
+- Python 3.9 or later (standard library only). The 1.0 tests passed on 3.9, 3.11 and 3.13 on Linux.
+  The full 1.1 suite has been run on Python 3.14 only: on Windows 11 and on Ubuntu (WSL). macOS is untested.
+- Optional: `git` (committed `.env` check and `--history`), the `openssl` command at 3.5 or later (`--host`; the
   tool runs the `openssl` program, not Python's `ssl` module, so on Windows it must be on `PATH`),
   `psql` (`--db`), `pip-audit` and `npm` (`--deps`).
 
 ## Download and install
 
-Download [pq-stack-check-1.0.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.0.0/pq-stack-check-1.0.0.zip)
+Download [pq-stack-check-1.1.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.1.0/pq-stack-check-1.1.0.zip)
 from the [latest release](https://github.com/SLSoftware-UK/pq-stack-check/releases/latest). The
 release notes give its SHA-256 checksum.
 
 To use it as a Claude Code skill, unzip it into `~/.claude/skills/` so that you end up with
 `~/.claude/skills/pq-stack-check/SKILL.md`. On Windows that folder is `%USERPROFILE%\.claude\skills\`.
 
-More information: <https://slsoftware.co.uk/pq-stack-check/>
+More information: <https://www.slsoftware.co.uk/pq-stack-check/>
 
 ## Use
 
@@ -34,6 +34,16 @@ python3 pq-stack-check/scripts/pq_check.py /path/to/project
 ```
 
 On Windows use `python` in place of `python3`.
+
+To also scan every commit for secrets that were added and later removed (offline, read-only):
+
+```bash
+python3 pq-stack-check/scripts/pq_check.py /path/to/project --history
+```
+
+It reads only added lines, uses the same patterns as the current-file scan, and reports the file, the
+kind of secret and the commits, never the value. It covers up to 5,000 commits, 200 MB of history and
+180 seconds, and says so under "Not checked" if it stops early or the clone is shallow.
 
 In CI (exit code 1 when a finding meets the threshold, 2 for a usage error):
 
@@ -54,6 +64,8 @@ Detection uses manifests, file names and a few content patterns. Correct it with
 ## Privacy and safety
 
 - The default scan is offline, writes nothing (except `--report`) and does not run project code.
+  `--history` is also offline. It runs `git log` with `--no-ext-diff --no-textconv` so a repository's
+  own git config cannot make git run programs.
 - Matched secret values are never printed. File paths and some identifiers are, so treat reports as private.
 - `--host` and `--db` connect to systems: only use them on ones you are authorised to test.
 - `--deps` contacts package services and can run build code: trusted projects only.
@@ -62,19 +74,24 @@ Detection uses manifests, file names and a few content patterns. Correct it with
 ## Known limits
 
 - Line-based rules miss values split over several lines, and cannot follow variables.
-- Git history is not scanned.
+- `--history` is a first pass: the same patterns as the current files, no entropy checks, no live
+  verification, and it cannot tell whether a secret was rotated. Use gitleaks or trufflehog for a
+  thorough scan. Merge-commit diffs are not read (the commits they merge are).
 - Some findings are context-blind. A hard-coded `SECRET_KEY` is reported HIGH even when it is a
   development fallback behind `if DEBUG:` that production refuses to use. Range pins such as
   `django>=6.1,<6.2` are reported as "not pinned" (LOW).
-- `--host`: tested once, against a site served over TLS 1.3 that negotiated `X25519MLKEM768`,
-  using OpenSSL 3.5.7 on Windows. The result matched a direct `openssl s_client` call. It was not
-  compared with a browser's developer tools, and the failure and fallback paths are less tested.
-  It needs `openssl` on `PATH`; without it the probe is skipped and listed under "Not checked".
-- `--deps`: `pip-audit` 2.10.1 (clean result) and `npm audit` (vulnerabilities found) have been run
-  for real on Windows. An `npm audit` finding can mean "issues found" or "the tool failed to run", so
-  run it directly to see which. The clean-project case for `npm` was not confirmed.
-- `--db` has not been tested against a live database.
-- `test_hostile_names_are_neutralised` is skipped on Windows (the file name is not allowed there).
+- `--host`: tested against a real site that negotiated `X25519MLKEM768` (the result matched a direct
+  `openssl s_client` call), and against a local `openssl s_server` for the hybrid, classical-only and
+  closed-port cases, plus a fake old OpenSSL and a missing OpenSSL. Not compared with a browser's
+  developer tools. Needs `openssl` 3.5+ on `PATH`; without it the probe is skipped and listed under
+  "Not checked".
+- `--deps`: run for real with `pip-audit` 2.10.1 and `npm` 11 on Windows, for both a vulnerable and a
+  clean project. A tool that fails to run (for example no network) is listed under "Not checked" and is
+  no longer reported as a finding. Composer, Bundler, Go, Cargo, .NET and Java audits are not run.
+- `--db`: tested against a throwaway PostgreSQL 18.7 container, with TLS off, then with TLS on,
+  `ssl_groups = X25519MLKEM768:X25519` and `password_encryption = md5`, and against an unreachable
+  server. Not tested: PostgreSQL before 18 (it has no `ssl_groups` setting, so that check stays
+  silent), poolers such as PgBouncer, or a remote server with a real certificate.
 - macOS is untested.
 - Version and library advice is dated 3 December 2026.
 
@@ -95,3 +112,14 @@ case that should not match. Run:
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+Three groups of tests are opt-in because they need a network, real tools or a database:
+
+```bash
+# real pip-audit and npm against known-vulnerable and clean projects (network)
+PQ_CHECK_NETWORK_TESTS=1 python3 -m unittest discover -s tests
+# --db: point the usual PG* variables at a throwaway database you can write to (it creates and drops one table)
+PQ_CHECK_PG_TESTS=1 python3 -m unittest discover -s tests
+```
+
+The `--host` tests start a local `openssl s_server` and are skipped unless `openssl` 3.5+ is on `PATH`.

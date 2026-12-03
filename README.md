@@ -31,7 +31,7 @@ It is a pattern-based first pass, **not a security audit**. It will miss things 
 
 ## Download and install
 
-Download [pq-stack-check-1.3.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.3.0/pq-stack-check-1.3.0.zip)
+Download [pq-stack-check-1.3.1.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.3.1/pq-stack-check-1.3.1.zip)
 from the [latest release](https://github.com/SLSoftware-UK/pq-stack-check/releases/latest). The
 release notes give its SHA-256 checksum.
 
@@ -115,11 +115,18 @@ Detection uses manifests, file names and a few content patterns. Correct it with
 - Some findings are context-blind. A hard-coded `SECRET_KEY` is reported HIGH even when it is a
   development fallback behind `if DEBUG:` that production refuses to use. Range pins such as
   `django>=6.1,<6.2` are reported as "not pinned" (LOW).
-- `--host`: tested against a real site that negotiated `X25519MLKEM768` (the result matched a direct
-  `openssl s_client` call), and against a local `openssl s_server` for the hybrid, classical-only and
-  closed-port cases, plus a fake old OpenSSL and a missing OpenSSL. Not compared with a browser's
-  developer tools. Needs `openssl` 3.5+ on `PATH`; without it the probe is skipped and listed under
-  "Not checked".
+- `--host`: tested on Windows with OpenSSL 3.5.7 and on Ubuntu (WSL) with OpenSSL 3.5.5. It negotiated
+  `X25519MLKEM768` against a real site (the result matched a direct `openssl s_client` call), and it
+  was run against a local `openssl s_server` for the hybrid, classical-only and closed-port cases. Three
+  environment cases are tested automatically: OpenSSL missing, OpenSSL older than 3.5 and LibreSSL.
+  Each is listed under "Not checked" and never reported as a pass. Not compared with a browser's
+  developer tools, and not run on macOS.
+  - Needs OpenSSL 3.5 or later as `openssl` on `PATH`. Check with `openssl version`: it must say
+    `OpenSSL 3.5` or higher. Many Linux releases ship 3.0 to 3.2, and macOS's `/usr/bin/openssl` is
+    LibreSSL, so neither works as it is.
+  - Windows: the one included with Git for Windows is 3.5.x. Linux: use a distribution release that
+    ships 3.5 or later. macOS: install a current OpenSSL (for example with Homebrew) and put it first on
+    `PATH`. These install routes are not tested here; only the version check is.
 - `--deps`: run for real with `pip-audit` 2.10.1 and `npm` 11 on Windows, for both a vulnerable and a
   clean project. A tool that fails to run (for example no network) is listed under "Not checked" and is
   no longer reported as a finding. Composer, Bundler, Go, Cargo, .NET and Java audits are not run.

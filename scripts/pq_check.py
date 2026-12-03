@@ -20,7 +20,8 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-import rules  # noqa: E402  (sibling modules)
+import deps  # noqa: E402  (sibling modules)
+import rules  # noqa: E402
 from detect import STACKS, detect, manual_checks  # noqa: E402
 
 FACTS_DATE = datetime.date(2026, 12, 3)  # when version and library statements were checked
@@ -65,7 +66,8 @@ def walk(root, patterns=()):
                 if is_excluded(rel, patterns):
                     excluded.append(rel)
                     continue
-                if p.stat().st_size > MAX_BYTES:
+                if p.stat().st_size > MAX_BYTES and not (p.name.lower() in deps.LOCK_NAMES
+                                                         and p.stat().st_size <= deps.MAX_LOCK_BYTES):
                     if p.suffix in rules.BY_EXTENSION:
                         not_checked.append(clean(f"{rel}: over {MAX_BYTES} bytes, skipped"))
                     continue
@@ -287,6 +289,22 @@ def check_requirements(text, rel):
                 "Binary psycopg bundles its own libpq/OpenSSL. Updating the base image does not update these.")
         if "==" not in line and "@" not in line:
             add("LOW", "unpinned", where, "Dependency is not pinned to an exact version.")
+
+
+def check_library_versions(files):
+    names = [rel.rsplit("/", 1)[-1] for rel, _ in files]
+    for sev, where, msg in deps.evaluate(deps.find_entries(files)):
+        add(sev, "library-version", where, msg)
+    parsed = [n for n in names if any(match(n.lower()) for match, _ in deps.PARSERS)]
+    unread = sorted({n for n in names if n in deps.READ_BUT_NOT_PARSED})
+    if parsed:
+        not_checked.append("Library versions are checked for a short list of libraries only (see references/dependencies.md)")
+    if unread:
+        not_checked.append(clean("Library versions not read from: " + ", ".join(unread)
+                                 + " (only requirements*.txt, pyproject.toml, Pipfile, Pipfile.lock, poetry.lock, uv.lock, "
+                                 "package.json and package-lock.json are read)"))
+    if deps.tomllib is None and any(n.lower() in ("pyproject.toml", "pipfile", "poetry.lock", "uv.lock") for n in names):
+        not_checked.append("This Python has no tomllib (3.11+): TOML files were read with a simplified parser")
 
 
 def check_nginx(text, rel):
@@ -711,7 +729,7 @@ def stack_lines(stacks):
 
 
 def references(stacks):
-    return sorted({"general"} | {STACKS[s][2] for s in stacks})
+    return sorted({"general", "dependencies"} | {STACKS[s][2] for s in stacks})
 
 
 def render(stacks):
@@ -767,6 +785,7 @@ def main():
         return 0
 
     check_files(files, stacks)
+    check_library_versions(files)
     check_git(root, a.exclude, a.history)
     if a.history:
         check_history(root, a.exclude)

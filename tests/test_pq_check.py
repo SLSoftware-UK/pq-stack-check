@@ -484,5 +484,277 @@ class DepsLive(unittest.TestCase):
         self.assertFalse([n for n in clean_run["not_checked"] if "did not complete" in n])
 
 
+# ---------------------------------------------------------------- library versions
+
+def load_deps():
+    sys.path.insert(0, str(SCRIPT.parent))
+    try:
+        import deps
+    finally:
+        sys.path.remove(str(SCRIPT.parent))
+    return deps
+
+
+def library_findings(files):
+    out, _ = scan(files)
+    return [(f["severity"], f["where"], f["message"]) for f in out["findings"] if f["check"] == "library-version"], out
+
+
+class VersionLogic(unittest.TestCase):
+    def test_version_ordering_including_prereleases(self):
+        d = load_deps()
+        self.assertTrue(d.below("2.9.10", "2.9.11"))
+        self.assertFalse(d.below("2.9.11", "2.9.11"))
+        self.assertFalse(d.below("3.0", "2.9.11"))
+        self.assertTrue(d.below("2.9.11rc1", "2.9.11"))   # a release candidate is below the release
+        self.assertTrue(d.below("6.1.0-beta.1", "6.1.0"))
+        self.assertFalse(d.below("45.0.1", "45.0.1"))
+        self.assertFalse(d.below("not-a-version", "1.0"))  # unknown is never reported as too old
+
+    def test_python_specifiers(self):
+        d = load_deps()
+        self.assertEqual(d.python_spec("==2.9.10"), ("exact", "2.9.10"))
+        self.assertEqual(d.python_spec(">=2.9,<3"), ("lower", "2.9"))
+        self.assertEqual(d.python_spec("~=2.9.1"), ("lower", "2.9.1"))
+        self.assertEqual(d.python_spec("==2.9.*"), ("lower", "2.9.0"))
+        self.assertEqual(d.python_spec(">=2.0,>=2.5"), ("lower", "2.5"))
+        self.assertEqual(d.python_spec("<3"), ("any", None))
+        self.assertEqual(d.python_spec(""), ("any", None))
+
+    def test_npm_specifiers(self):
+        d = load_deps()
+        self.assertEqual(d.npm_spec("6.0.13"), ("exact", "6.0.13"))
+        self.assertEqual(d.npm_spec("^6.1.0"), ("lower", "6.1.0"))
+        self.assertEqual(d.npm_spec("~5.2.0"), ("lower", "5.2.0"))
+        self.assertEqual(d.npm_spec(">=5 <7"), ("lower", "5"))
+        self.assertEqual(d.npm_spec("5.x"), ("lower", "5.0"))
+        self.assertEqual(d.npm_spec("^4.0.0 || ^6.2.0"), ("lower", "4.0.0"))
+        for odd in ("*", "latest", "", "git+https://example.invalid/x.git", "workspace:*", "file:../x"):
+            self.assertEqual(d.npm_spec(odd), ("any", None), odd)
+
+    def test_names_are_normalised(self):
+        d = load_deps()
+        self.assertEqual(d.normalise("Psycopg2_Binary"), "psycopg2-binary")
+        self.assertEqual(d.normalise("psycopg2.binary"), "psycopg2-binary")
+
+
+class TomlReader(unittest.TestCase):
+    POETRY_LOCK = '''# generated
+[[package]]
+name = "Psycopg2-Binary"
+version = "2.9.10"
+description = "psycopg2 - Python-PostgreSQL Database Adapter"
+optional = false
+python-versions = ">=3.8"
+files = [
+    {file = "psycopg2-binary-2.9.10.tar.gz", hash = "sha256:aaaa"},
+    {file = "psycopg2_binary-2.9.10-cp312-win_amd64.whl", hash = "sha256:bbbb"},
+]
+
+[package.dependencies]
+other = ">=1"
+
+[[package]]
+name = "paramiko"
+version = "4.0.0"
+
+[metadata]
+lock-version = "2.0"
+'''
+    PYPROJECT = '''[project]
+name = "demo"
+dependencies = [
+    "psycopg[binary]>=3.1",   # a comment
+    "cryptography>=44; python_version > '3.9'",
+]
+
+[project.optional-dependencies]
+ssh = ["paramiko>=3"]
+
+[tool.poetry.dependencies]
+python = "^3.12"
+asyncssh = {version = "^2.10", extras = ["x"]}
+'''
+
+    def test_fallback_reader_agrees_with_tomllib(self):
+        d = load_deps()
+        if d.tomllib is None:
+            self.skipTest("no tomllib on this Python; the fallback is the only reader here")
+        for text in (self.POETRY_LOCK, self.PYPROJECT):
+            real, fallback = d.tomllib.loads(text), d.parse_toml_subset(text)
+            self.assertEqual([(p["name"], p["version"]) for p in real.get("package", [])],
+                             [(p["name"], p["version"]) for p in fallback.get("package", [])])
+            self.assertEqual(real.get("project", {}).get("dependencies"), fallback.get("project", {}).get("dependencies"))
+            self.assertEqual(real.get("project", {}).get("optional-dependencies"),
+                             fallback.get("project", {}).get("optional-dependencies"))
+            self.assertEqual(real.get("tool", {}).get("poetry", {}).get("dependencies"),
+                             fallback.get("tool", {}).get("poetry", {}).get("dependencies"))
+
+    def test_parsers_give_the_same_entries_with_either_reader(self):
+        d = load_deps()
+        saved = d.tomllib
+        try:
+            d.tomllib = None  # force the fallback even where tomllib exists
+            lock = d.parse_toml_lock(self.POETRY_LOCK)
+            project = d.parse_pyproject(self.PYPROJECT)
+        finally:
+            d.tomllib = saved
+        self.assertIn(("pypi", "psycopg2-binary", "locked", "2.9.10", 0), lock)
+        self.assertIn(("pypi", "paramiko", "locked", "4.0.0", 0), lock)
+        self.assertIn(("pypi", "psycopg", "lower", "3.1", 0), project)
+        self.assertIn(("pypi", "psycopg-binary", "lower", "3.1", 0), project)
+        self.assertIn(("pypi", "cryptography", "lower", "44", 0), project)
+        self.assertIn(("pypi", "paramiko", "lower", "3", 0), project)
+        self.assertIn(("pypi", "asyncssh", "lower", "2.10", 0), project)
+
+    def test_broken_toml_does_not_crash(self):
+        d = load_deps()
+        for junk in ("[[[[", "name = ", "= = =", '"unterminated', "\x00\x01"):
+            d.parse_pyproject(junk)
+            d.parse_toml_lock(junk)
+            d.parse_pipfile(junk)
+
+
+class LibraryVersions(unittest.TestCase):
+    def test_exact_pin_below_threshold(self):
+        found, _ = library_findings({"requirements.txt": "psycopg2-binary==2.9.10\n"})
+        self.assertEqual(len(found), 1)
+        sev, where, msg = found[0]
+        self.assertEqual((sev, where), ("MEDIUM", "requirements.txt:1"))
+        self.assertIn("pinned", msg)
+        self.assertIn("Use 2.9.11 or later", msg)
+        self.assertIn("1.1.1", msg)
+
+    def test_at_or_above_threshold_is_clean(self):
+        for pin in ("psycopg2-binary==2.9.11", "psycopg2-binary==2.9.13", "psycopg-binary==3.3.9", "cryptography==48.0.0",
+                    "paramiko==5.1.0", "asyncssh==2.24.2"):
+            found, _ = library_findings({"requirements.txt": pin + "\n"})
+            self.assertEqual(found, [], pin)
+
+    def test_lower_bound_only_says_older_versions_are_allowed(self):
+        found, _ = library_findings({"requirements.txt": "psycopg2-binary>=2.9\n"})
+        self.assertEqual([(s, w) for s, w, _ in found], [("LOW", "requirements.txt:1")])
+        self.assertIn("still allows", found[0][2])
+        self.assertIn("Set a minimum of 2.9.11", found[0][2])
+        self.assertEqual(library_findings({"requirements.txt": "psycopg2-binary>=2.9.11\n"})[0], [])
+
+    def test_unconstrained_and_unrelated_packages_are_ignored(self):
+        found, _ = library_findings({"requirements.txt": "psycopg2-binary\nrequests==2.0.0\nflask>=1\n"})
+        self.assertEqual(found, [])
+
+    def test_psycopg_binary_extra_counts_but_plain_psycopg_does_not(self):
+        found, _ = library_findings({"requirements.txt": "psycopg[binary]==3.2.7\n"})
+        self.assertEqual(len(found), 1)
+        self.assertIn("psycopg-binary 3.2.7", found[0][2])
+        self.assertEqual(library_findings({"requirements.txt": "psycopg==3.2.7\n"})[0], [])
+        self.assertEqual(library_findings({"requirements.txt": "psycopg[pool]==3.2.7\n"})[0], [])
+
+    def test_requirement_line_noise_is_handled(self):
+        text = ("# comment\n-r other.txt\n--index-url https://example.invalid/simple\n"
+                "Psycopg2_Binary==2.9.10 ; python_version >= '3.9' \\\n    --hash=sha256:abc123\n"
+                "git+https://example.invalid/x.git\n./local\n")
+        found, _ = library_findings({"requirements.txt": text})
+        self.assertEqual([(s, w) for s, w, _ in found], [("MEDIUM", "requirements.txt:4")])
+
+    def test_cryptography_tiers_report_only_the_first_that_applies(self):
+        found, _ = library_findings({"requirements.txt": "cryptography==44.0.0\n"})
+        self.assertEqual([(s, "45.0.1" in m) for s, _, m in found], [("MEDIUM", True)])
+        found, _ = library_findings({"requirements.txt": "cryptography==46.0.0\n"})
+        self.assertEqual([(s, "48.0.0" in m) for s, _, m in found], [("INFO", True)])
+
+    def test_prerelease_of_the_threshold_is_below_it(self):
+        found, _ = library_findings({"requirements.txt": "psycopg2-binary==2.9.11rc1\n"})
+        self.assertEqual(len(found), 1)
+
+    def test_pyjwt_has_no_release_that_supports_post_quantum(self):
+        found, _ = library_findings({"requirements.txt": "PyJWT[crypto]==2.8.0\n"})
+        self.assertEqual([(s, w) for s, w, _ in found], [("INFO", "requirements.txt:1")])
+        self.assertIn("No released PyJWT", found[0][2])
+
+    def test_pyproject_pep621_with_extras_in_brackets(self):
+        text = ('[project]\nname = "x"\ndependencies = [\n    "psycopg[binary]>=3.1",\n    "paramiko>=3",\n]\n')
+        found, _ = library_findings({"pyproject.toml": text})
+        self.assertEqual(sorted(m.split()[0] for _, _, m in found), ["paramiko", "psycopg-binary"])
+        self.assertTrue(all(s == "LOW" for s, _, _ in found))
+
+    def test_pyproject_poetry_caret_and_inline_table(self):
+        text = ('[tool.poetry.dependencies]\npython = "^3.12"\npsycopg2-binary = "^2.9.5"\n'
+                'cryptography = {version = ">=44", extras = ["x"]}\n')
+        found, _ = library_findings({"pyproject.toml": text})
+        self.assertEqual(sorted(m.split()[0] for _, _, m in found), ["cryptography", "psycopg2-binary"])
+
+    def test_lock_file_beats_the_manifests_lower_bound_in_the_same_folder(self):
+        lock = '[[package]]\nname = "psycopg2-binary"\nversion = "2.9.10"\n\n[package.dependencies]\nx = "1"\n\n[[package.files]]\nfile = "f"\n'
+        project = '[project]\nname = "x"\ndependencies = ["psycopg2-binary>=2.9"]\n'
+        found, _ = library_findings({"poetry.lock": lock, "pyproject.toml": project})
+        self.assertEqual([(s, w) for s, w, _ in found], [("MEDIUM", "poetry.lock")])
+        self.assertIn("installed", found[0][2])
+
+    def test_uv_lock_and_pipfile_lock(self):
+        uv = '[[package]]\nname = "paramiko"\nversion = "4.0.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+        found, _ = library_findings({"uv.lock": uv})
+        self.assertEqual([(s, w) for s, w, _ in found], [("LOW", "uv.lock")])
+        pipfile = '[packages]\nparamiko = "*"\n'
+        self.assertEqual(library_findings({"Pipfile": pipfile})[0], [])
+        lock = json.dumps({"default": {"paramiko": {"version": "==4.0.0"}}, "develop": {}})
+        found, _ = library_findings({"Pipfile": pipfile, "Pipfile.lock": lock})
+        self.assertEqual([(s, w) for s, w, _ in found], [("LOW", "Pipfile.lock")])
+
+    def test_package_json_ranges_and_exact_pins(self):
+        cases = {"^5.2.0": "LOW", "6.0.13": "LOW", "~6.0.0": "LOW", "^6.1.0": None, "6.2.19": None, "*": None, "latest": None}
+        for spec, expected in cases.items():
+            found, _ = library_findings({"package.json": json.dumps({"dependencies": {"jose": spec}})})
+            self.assertEqual([s for s, _, _ in found] or [None], [expected], spec)
+        found, _ = library_findings({"package.json": json.dumps({"devDependencies": {"jose": "^5.0.0"}})})
+        self.assertEqual(len(found), 1)
+
+    def test_package_lock_reports_the_installed_old_copy(self):
+        lock = {"lockfileVersion": 3, "packages": {"": {"name": "x"},
+                "node_modules/jose": {"version": "5.9.6"},
+                "node_modules/a/node_modules/jose": {"version": "6.2.0"}}}
+        found, _ = library_findings({"package-lock.json": json.dumps(lock), "package.json": json.dumps({"dependencies": {"jose": "^5.0.0"}})})
+        self.assertEqual([(s, w) for s, w, _ in found], [("LOW", "package-lock.json")])
+        self.assertIn("5.9.6", found[0][2])
+
+    def test_package_lock_version_1_layout(self):
+        lock = {"lockfileVersion": 1, "dependencies": {"jose": {"version": "5.9.6", "dependencies": {"jose": {"version": "6.2.0"}}}}}
+        found, _ = library_findings({"package-lock.json": json.dumps(lock)})
+        self.assertEqual(len(found), 1)
+
+    def test_a_lock_file_over_the_normal_size_limit_is_still_read(self):
+        packages = {"": {"name": "x"}, "node_modules/jose": {"version": "5.9.6"}}
+        for i in range(12000):
+            packages[f"node_modules/filler-{i}"] = {"version": "1.0.0", "resolved": "https://example.invalid/" + "x" * 60 + str(i),
+                                                    "integrity": "sha512-" + "A" * 70}
+        text = json.dumps({"lockfileVersion": 3, "packages": packages})
+        self.assertGreater(len(text), 1_000_000)
+        found, out = library_findings({"package-lock.json": text})
+        self.assertEqual([(s, w) for s, w, _ in found], [("LOW", "package-lock.json")])
+        self.assertFalse([n for n in out["not_checked"] if "package-lock.json" in n and "skipped" in n])
+
+    def test_monorepo_folders_are_judged_separately(self):
+        found, _ = library_findings({"backend/requirements.txt": "psycopg2-binary==2.9.10\n",
+                                     "frontend/package-lock.json": json.dumps({"packages": {"node_modules/jose": {"version": "5.0.0"}}}),
+                                     "other/requirements.txt": "psycopg2-binary==2.9.13\n"})
+        self.assertEqual(sorted(w for _, w, _ in found), ["backend/requirements.txt:1", "frontend/package-lock.json"])
+
+    def test_malformed_manifests_do_not_crash_the_scan(self):
+        files = {"package.json": "{not json", "package-lock.json": "[]", "Pipfile.lock": "null", "pyproject.toml": "[[[[",
+                 "poetry.lock": "name = ", "requirements.txt": "\x00\x01\n==\n[extra]\n"}
+        found, out = library_findings(files)
+        self.assertEqual(found, [])
+
+    def test_unread_manifests_are_listed_not_passed(self):
+        found, out = library_findings({"yarn.lock": "# yarn\n", "pom.xml": "<project/>\n", "requirements.txt": "flask\n"})
+        notes = " ".join(out["not_checked"])
+        self.assertIn("yarn.lock", notes)
+        self.assertIn("pom.xml", notes)
+        self.assertIn("short list of libraries", notes)
+
+    def test_guidance_line_names_the_dependencies_reference(self):
+        _, out = library_findings({"requirements.txt": "flask\n"})
+        self.assertIn("dependencies", out["references"])
+
+
 if __name__ == "__main__":
     unittest.main()

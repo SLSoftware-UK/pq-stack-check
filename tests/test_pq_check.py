@@ -400,6 +400,29 @@ class HostProbeEnvironment(unittest.TestCase):
             self.assertTrue(any("needs OpenSSL 3.5+" in n for n in out["not_checked"]))
             self.assertFalse([f for f in out["findings"] if f["check"] == "pq-tls"])
 
+    def test_libressl_is_reported_not_silently_passed(self):
+        # macOS ships LibreSSL as /usr/bin/openssl; it has no X25519MLKEM768 support to probe with.
+        with tempfile.TemporaryDirectory() as d:
+            self.fake_openssl(d, "LibreSSL 3.3.6")
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ.get("PATH", ""))
+            out, _ = scan({"a.txt": "x\n"}, "--host", "example.invalid", env=env)
+            self.assertTrue(any("needs OpenSSL 3.5+" in n and "LibreSSL" in n for n in out["not_checked"]))
+            self.assertFalse([f for f in out["findings"] if f["check"] == "pq-tls"])
+
+    def probe_notes(self, banner):
+        with tempfile.TemporaryDirectory() as d:
+            self.fake_openssl(d, banner)
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ.get("PATH", ""))
+            out, _ = scan({"a.txt": "x\n"}, "--host", "example.invalid", env=env)
+            return out["not_checked"]
+
+    def test_version_boundary_and_libressl_with_a_high_number(self):
+        too_old = lambda notes: any("needs OpenSSL 3.5+" in n for n in notes)
+        self.assertTrue(too_old(self.probe_notes("OpenSSL 3.4.9 1 Jan 2026")))
+        self.assertFalse(too_old(self.probe_notes("OpenSSL 3.5.0 8 Apr 2025")))   # accepted, then fails to connect
+        self.assertFalse(too_old(self.probe_notes("OpenSSL 4.0.0 1 Jan 2027")))
+        self.assertTrue(too_old(self.probe_notes("LibreSSL 4.0.0")))             # a higher number than 3.5 is still not OpenSSL
+
     def test_missing_openssl_is_reported(self):
         with tempfile.TemporaryDirectory() as d:
             env = dict(os.environ, PATH=d)

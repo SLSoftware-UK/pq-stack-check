@@ -12,7 +12,7 @@ These are readiness thresholds, not defects: a library below its threshold still
 | `asyncssh` | 2.18.0 | LOW | ML-KEM SSH key exchange (needs liboqs). From 2.24.0 it can use ML-KEM from `cryptography` instead. | [Changes](https://github.com/ronf/asyncssh/blob/develop/docs/changes.rst), 2.18.0, 26 Oct 2024 and 2.24.0, 27 Jun 2026 |
 | `paramiko` | 5.1.0 | LOW | `mlkem768x25519-sha256` SSH key exchange. Needs a `cryptography` that exposes ML-KEM (48.0.0 or later with OpenSSL 3.5+). | Wheel inspection: `kex_mlkem` is in 5.1.0 (2026-10-18) and not in 5.0.1 |
 | `jose` (npm) | 6.1.0 | LOW | ML-DSA algorithm identifiers for JOSE. Whether it works at run time also depends on the JavaScript runtime. | [Changelog](https://github.com/panva/jose/blob/main/CHANGELOG.md), 6.1.0, 2025-08-27 |
-| `PyJWT` | none | INFO | No released version supports post-quantum signatures (changelog checked to 2.15.1, 2026-09-28). The pull request was still open on 3 December 2026: <https://github.com/jpadilla/pyjwt/issues/1256>. | Changelog has no such entry |
+| `PyJWT` | none | INFO | No released version supports post-quantum signatures (changelog checked to 2.15.1, 2026-09-28). The pull request "Add support for ML-DSA" was still open on 3 December 2026: <https://github.com/jpadilla/pyjwt/pull/1256>. | Changelog has no such entry |
 
 Reported as `library-version`. How a version is found, most reliable first: a lock file (installed
 version), an exact pin (`==`), then a lower bound (`>=`, `~=`, `^`, `~`), which can only say that older

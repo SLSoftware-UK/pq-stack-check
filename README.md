@@ -31,7 +31,7 @@ It is a pattern-based first pass, **not a security audit**. It will miss things 
 
 ## Download and install
 
-Download [pq-stack-check-1.2.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.2.0/pq-stack-check-1.2.0.zip)
+Download [pq-stack-check-1.3.0.zip](https://github.com/SLSoftware-UK/pq-stack-check/releases/download/v1.3.0/pq-stack-check-1.3.0.zip)
 from the [latest release](https://github.com/SLSoftware-UK/pq-stack-check/releases/latest). The
 release notes give its SHA-256 checksum.
 
